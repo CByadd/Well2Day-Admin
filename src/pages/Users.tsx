@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useMemo, useState, useEffect } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
@@ -25,7 +25,7 @@ import {
 import { Search, Users as UsersIcon, Loader2, Activity, Download, FileText } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import api from "@/lib/api";
-import * as XLSX from "xlsx";
+import { exportRecords, ExportFormat } from "@/lib/exportUtils";
 
 interface User {
   id: string;
@@ -47,14 +47,25 @@ const Users = () => {
   const [searchQuery, setSearchQuery] = useState("");
   const [exporting, setExporting] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
-  const [exportFormat, setExportFormat] = useState<"excel" | "csv" | "json">("excel");
+  const [exportFormat, setExportFormat] = useState<ExportFormat>("excel");
   const [exportScope, setExportScope] = useState<"filtered" | "all">("filtered");
+  const [exportMinRecords, setExportMinRecords] = useState("");
   const [exportCategories, setExportCategories] = useState<Record<string, boolean>>({
     Normal: true,
     Overweight: true,
     Obese: true,
     Underweight: true,
     None: true,
+  });
+  const [exportColumns, setExportColumns] = useState<Record<string, boolean>>({
+    Name: true,
+    Mobile: true,
+    "Joined Date": true,
+    "BMI Records": true,
+    "Latest BMI": true,
+    "BMI Category": true,
+    "Screen ID": true,
+    "Last Updated": true,
   });
   const { toast } = useToast();
 
@@ -104,85 +115,81 @@ const Users = () => {
     }
   };
 
+  const exportFilteredUsers = useMemo(() => {
+    let dataToProcess = exportScope === "filtered" ? filteredUsers : users;
+
+    const activeCategories = Object.entries(exportCategories)
+      .filter(([_, active]) => active)
+      .map(([cat]) => cat.toLowerCase());
+
+    dataToProcess = dataToProcess.filter((user) => {
+      const userCat = (user.latestBMI?.category || "None").toLowerCase();
+      return activeCategories.includes(userCat);
+    });
+
+    const minRecs = exportMinRecords.trim() ? Number(exportMinRecords) : null;
+    if (minRecs != null && !Number.isNaN(minRecs)) {
+      dataToProcess = dataToProcess.filter((u) => (u.totalBMIRecords || 0) >= minRecs);
+    }
+
+    return dataToProcess;
+  }, [exportScope, filteredUsers, users, exportCategories, exportMinRecords]);
+
   const handleExportData = () => {
     try {
       setExporting(true);
 
-      let dataToProcess = exportScope === "filtered" ? filteredUsers : users;
+      const selectedCols = Object.entries(exportColumns)
+        .filter(([_, enabled]) => enabled)
+        .map(([col]) => col);
 
-      // Filter by category selection
-      const activeCategories = Object.entries(exportCategories)
-        .filter(([_, active]) => active)
-        .map(([cat]) => cat);
-
-      if (activeCategories.length < 5) {
-        dataToProcess = dataToProcess.filter((user) => {
-          const userCat = user.latestBMI ? user.latestBMI.category : "None";
-          return activeCategories.includes(userCat);
+      if (selectedCols.length === 0) {
+        toast({
+          title: "No columns selected",
+          description: "Select at least one column to export.",
+          variant: "destructive",
         });
+        return;
       }
 
-      if (dataToProcess.length === 0) {
+      if (exportFilteredUsers.length === 0) {
         toast({
           title: "No users match export filters",
           description: "Please adjust your filter options and try again.",
           variant: "destructive",
         });
-        setExportModalOpen(false);
         return;
       }
 
-      const formattedData = dataToProcess.map((user, index) => ({
-        '#': index + 1,
-        'Name': user.name,
-        'Mobile': user.mobile,
-        'Joined Date': user.createdAt ? new Date(user.createdAt).toLocaleDateString() : '-',
-        'BMI Records': user.totalBMIRecords || 0,
-        'Latest BMI': user.latestBMI ? user.latestBMI.bmi.toFixed(1) : '-',
-        'BMI Category': user.latestBMI ? user.latestBMI.category : 'None',
-        'Screen ID': user.latestBMI ? user.latestBMI.screenId : '-',
-        'Last Updated': user.latestBMI ? new Date(user.latestBMI.timestamp).toLocaleDateString() : '-',
-      }));
+      const formattedData = exportFilteredUsers.map((user, index) => {
+        const fullRow: Record<string, unknown> = {
+          "#": index + 1,
+          "Name": user.name,
+          "Mobile": user.mobile,
+          "Joined Date": user.createdAt ? new Date(user.createdAt).toLocaleDateString() : "-",
+          "BMI Records": user.totalBMIRecords || 0,
+          "Latest BMI": user.latestBMI ? user.latestBMI.bmi.toFixed(1) : "-",
+          "BMI Category": user.latestBMI ? user.latestBMI.category : "None",
+          "Screen ID": user.latestBMI ? user.latestBMI.screenId : "-",
+          "Last Updated": user.latestBMI ? new Date(user.latestBMI.timestamp).toLocaleDateString() : "-",
+        };
+        const row: Record<string, unknown> = { "#": fullRow["#"] };
+        selectedCols.forEach((col) => {
+          row[col] = fullRow[col];
+        });
+        return row;
+      });
 
-      const dateStr = new Date().toISOString().split('T')[0];
-
-      if (exportFormat === "excel") {
-        const wb = XLSX.utils.book_new();
-        const ws = XLSX.utils.json_to_sheet(formattedData);
-        ws['!cols'] = [
-          { wch: 5 }, { wch: 20 }, { wch: 15 }, { wch: 15 },
-          { wch: 12 }, { wch: 12 }, { wch: 15 }, { wch: 20 }, { wch: 15 },
-        ];
-        XLSX.utils.book_append_sheet(wb, ws, 'Users');
-        const filename = `users_export_${dateStr}.xlsx`;
-        XLSX.writeFile(wb, filename);
-      } else if (exportFormat === "csv") {
-        const headers = Object.keys(formattedData[0]);
-        const rows = formattedData.map(row =>
-          headers.map(h => `"${String((row as any)[h]).replace(/"/g, '""')}"`).join(',')
-        );
-        const csvContent = [headers.join(','), ...rows].join('\n');
-        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = `users_export_${dateStr}.csv`;
-        link.click();
-        URL.revokeObjectURL(url);
-      } else if (exportFormat === "json") {
-        const jsonContent = JSON.stringify(formattedData, null, 2);
-        const blob = new Blob([jsonContent], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = `users_export_${dateStr}.json`;
-        link.click();
-        URL.revokeObjectURL(url);
-      }
+      const { filename, count } = exportRecords({
+        rows: formattedData,
+        filenamePrefix: "users_export",
+        sheetName: "Users",
+        format: exportFormat,
+      });
 
       toast({
         title: "Export successful",
-        description: `Exported ${formattedData.length} users in ${exportFormat.toUpperCase()} format`,
+        description: `Exported ${count} user(s) to ${filename}`,
       });
       setExportModalOpen(false);
     } catch (error: any) {
@@ -467,6 +474,19 @@ const Users = () => {
               </Select>
             </div>
 
+            {/* Min BMI Records */}
+            <div className="space-y-2">
+              <Label htmlFor="min-bmi-records" className="text-xs font-semibold">Minimum BMI Records</Label>
+              <Input
+                id="min-bmi-records"
+                type="number"
+                min={0}
+                placeholder="Any"
+                value={exportMinRecords}
+                onChange={(e) => setExportMinRecords(e.target.value)}
+              />
+            </div>
+
             {/* BMI Category Filters */}
             <div className="space-y-3">
               <Label className="text-xs font-semibold">Include BMI Categories</Label>
@@ -493,13 +513,48 @@ const Users = () => {
                 ))}
               </div>
             </div>
+
+            {/* Column Picker */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <Label className="text-xs font-semibold">Include Columns</Label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const allSelected = Object.values(exportColumns).every(Boolean);
+                    const next: Record<string, boolean> = {};
+                    Object.keys(exportColumns).forEach((k) => { next[k] = !allSelected; });
+                    setExportColumns(next);
+                  }}
+                  className="text-xs text-primary hover:underline"
+                >
+                  {Object.values(exportColumns).every(Boolean) ? "Deselect All" : "Select All"}
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5 p-3 bg-muted/30 rounded-lg border">
+                {Object.keys(exportColumns).map((col) => (
+                  <div key={col} className="flex items-center space-x-2">
+                    <Checkbox
+                      id={`user-col-${col}`}
+                      checked={exportColumns[col] !== false}
+                      onCheckedChange={(checked) =>
+                        setExportColumns((prev) => ({ ...prev, [col]: checked === true }))
+                      }
+                    />
+                    <label htmlFor={`user-col-${col}`} className="text-xs font-medium cursor-pointer">
+                      {col}
+                    </label>
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
 
           <DialogFooter>
             <Button variant="outline" onClick={() => setExportModalOpen(false)} disabled={exporting}>
               Cancel
             </Button>
-            <Button onClick={handleExportData} disabled={exporting}>
+            <Button onClick={handleExportData} disabled={exporting || exportFilteredUsers.length === 0}>
               {exporting ? (
                 <>
                   <Loader2 className="w-4 h-4 mr-2 animate-spin" />
@@ -508,7 +563,7 @@ const Users = () => {
               ) : (
                 <>
                   <Download className="w-4 h-4 mr-2" />
-                  Export Now
+                  Export {exportFilteredUsers.length} User{exportFilteredUsers.length === 1 ? "" : "s"}
                 </>
               )}
             </Button>

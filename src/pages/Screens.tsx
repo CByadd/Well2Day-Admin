@@ -1,9 +1,11 @@
-import { useState, useEffect } from "react";
+import { useMemo, useState, useEffect } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Plus, Search, Download, Filter, Eye, Loader2 } from "lucide-react";
 import ScreenEmptyState from "@/components/screens/ScreenEmptyState";
 import ConnectScreenModal from "@/components/screens/ConnectScreenModal";
@@ -12,7 +14,7 @@ import ScreenCardSkeleton from "@/components/screens/ScreenCardSkeleton";
 import { useToast } from "@/hooks/use-toast";
 import { useData } from "@/contexts/DataContext";
 import api from "@/lib/api";
-import * as XLSX from "xlsx";
+import { exportRecords, ExportFormat } from "@/lib/exportUtils";
 
 interface Screen {
   id: string;
@@ -35,6 +37,29 @@ const Screens = () => {
   const [statusFilter, setStatusFilter] = useState("all");
   const [showEmptyState, setShowEmptyState] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState<ExportFormat>("excel");
+  const [exportScope, setExportScope] = useState<"filtered" | "all">("filtered");
+  const [exportStatuses, setExportStatuses] = useState<Record<string, boolean>>({
+    online: true,
+    offline: true,
+    maintenance: true,
+  });
+  const [exportFlowFilter, setExportFlowFilter] = useState("all");
+  const [exportMinUsers, setExportMinUsers] = useState("");
+  const [exportColumns, setExportColumns] = useState<Record<string, boolean>>({
+    "Screen Name": true,
+    "Screen ID": true,
+    "Location": true,
+    "Status": true,
+    "Model": true,
+    "Last Sync": true,
+    "Playlist ID": true,
+    "Flow Type": true,
+    "Today Users": true,
+    "Total Users": true,
+    "Payment Amount": true,
+  });
   const { toast } = useToast();
 
   useEffect(() => {
@@ -89,55 +114,96 @@ const Screens = () => {
     }
   };
 
-  const handleExportCSV = () => {
+  const filteredScreens = screens.filter((screen) => {
+    const matchesSearch =
+      (screen.name || "").toLowerCase().includes(searchQuery.toLowerCase()) ||
+      (screen.id || "").toLowerCase().includes(searchQuery.toLowerCase());
+    const matchesStatus = statusFilter === "all" || screen.status === statusFilter;
+    return matchesSearch && matchesStatus;
+  });
+
+  const availableFlowTypes = useMemo(() => {
+    const types = new Set<string>();
+    screens.forEach((s) => {
+      if (s.flowType) types.add(s.flowType);
+    });
+    return Array.from(types).sort();
+  }, [screens]);
+
+  const exportFilteredScreens = useMemo(() => {
+    const base = exportScope === "filtered" ? filteredScreens : screens;
+    const minUsersNum = exportMinUsers.trim() ? Number(exportMinUsers) : null;
+    return base.filter((s) => {
+      if (exportStatuses[s.status] === false) return false;
+      if (exportFlowFilter !== "all" && (s.flowType || "") !== exportFlowFilter) return false;
+      if (minUsersNum != null && !Number.isNaN(minUsersNum) && (s.totalUsers || 0) < minUsersNum) {
+        return false;
+      }
+      return true;
+    });
+  }, [exportScope, filteredScreens, screens, exportStatuses, exportFlowFilter, exportMinUsers]);
+
+  const handleExportScreens = () => {
     try {
       setIsExporting(true);
+      const selectedCols = Object.entries(exportColumns)
+        .filter(([_, enabled]) => enabled)
+        .map(([col]) => col);
 
-      const exportData = filteredScreens.map((screen, index) => ({
-        '#': index + 1,
-        'Screen Name': screen.name || 'Unnamed Screen',
-        'Screen ID': screen.id,
-        'Location': screen.location || 'Not Specified',
-        'Status': screen.status,
-        'Model': screen.model || '-',
-        'Last Sync': screen.lastSync ? new Date(screen.lastSync).toLocaleString() : '-',
-        'Playlist ID': screen.playlistId || 'None',
-        'Flow Type': screen.flowType || '-',
-        'Today Users': screen.todayUsers || 0,
-        'Total Users': screen.totalUsers || 0,
-      }));
+      if (selectedCols.length === 0) {
+        toast({
+          title: "No columns selected",
+          description: "Select at least one column to export.",
+          variant: "destructive",
+        });
+        return;
+      }
 
-      const wb = XLSX.utils.book_new();
-      const ws = XLSX.utils.json_to_sheet(exportData);
+      if (exportFilteredScreens.length === 0) {
+        toast({
+          title: "No screens match filters",
+          description: "Adjust your export filters and try again.",
+          variant: "destructive",
+        });
+        return;
+      }
 
-      // Simple column widths
-      ws['!cols'] = [
-        { wch: 5 },   // #
-        { wch: 25 },  // Screen Name
-        { wch: 25 },  // Screen ID
-        { wch: 20 },  // Location
-        { wch: 12 },  // Status
-        { wch: 15 },  // Model
-        { wch: 20 },  // Last Sync
-        { wch: 20 },  // Playlist ID
-        { wch: 15 },  // Flow Type
-        { wch: 12 },  // Today Users
-        { wch: 12 },  // Total Users
-      ];
+      const rows = exportFilteredScreens.map((screen, index) => {
+        const fullRow: Record<string, unknown> = {
+          "#": index + 1,
+          "Screen Name": screen.name || "Unnamed Screen",
+          "Screen ID": screen.id,
+          "Location": screen.location || "Not Specified",
+          "Status": screen.status,
+          "Model": screen.model || "-",
+          "Last Sync": screen.lastSync ? new Date(screen.lastSync).toLocaleString() : "-",
+          "Playlist ID": screen.playlistId || "None",
+          "Flow Type": screen.flowType || "-",
+          "Today Users": screen.todayUsers || 0,
+          "Total Users": screen.totalUsers || 0,
+          "Payment Amount": screen.paymentAmount != null ? screen.paymentAmount : "-",
+        };
+        const filteredRow: Record<string, unknown> = { "#": fullRow["#"] };
+        selectedCols.forEach((col) => {
+          filteredRow[col] = fullRow[col];
+        });
+        return filteredRow;
+      });
 
-      XLSX.utils.book_append_sheet(wb, ws, 'Screens');
-
-      const date = new Date().toISOString().split('T')[0];
-      const filename = `screens_export_${date}.xlsx`;
-
-      XLSX.writeFile(wb, filename);
+      const { filename, count } = exportRecords({
+        rows,
+        filenamePrefix: "screens_export",
+        sheetName: "Screens",
+        format: exportFormat,
+      });
 
       toast({
         title: "Export successful",
-        description: `Exported ${exportData.length} screens to ${filename}`,
+        description: `Exported ${count} screen(s) to ${filename}`,
       });
+      setExportModalOpen(false);
     } catch (error: any) {
-      console.error('Export error:', error);
+      console.error("Export error:", error);
       toast({
         title: "Export failed",
         description: error.message || "Failed to export screens",
@@ -147,13 +213,6 @@ const Screens = () => {
       setIsExporting(false);
     }
   };
-
-  const filteredScreens = screens.filter((screen) => {
-    const matchesSearch = screen.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      screen.id.toLowerCase().includes(searchQuery.toLowerCase());
-    const matchesStatus = statusFilter === "all" || screen.status === statusFilter;
-    return matchesSearch && matchesStatus;
-  });
 
   const hasScreens = !showEmptyState && !isLoadingScreens && screens.length > 0;
 
@@ -230,22 +289,12 @@ const Screens = () => {
                 </Select>
                 <Button
                   variant="outline"
-                  className="hidden sm:flex"
-                  onClick={handleExportCSV}
-                  disabled={isExporting || filteredScreens.length === 0}
+                  onClick={() => setExportModalOpen(true)}
+                  disabled={isExporting || screens.length === 0}
                 >
-                  {isExporting ? (
-                    <>
-                      <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                      <span>Exporting...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Download className="w-4 h-4 mr-2" />
-                      <span className="hidden md:inline">Export CSV</span>
-                      <span className="md:hidden">Export</span>
-                    </>
-                  )}
+                  <Download className="w-4 h-4 mr-2" />
+                  <span className="hidden md:inline">Export Data</span>
+                  <span className="md:hidden">Export</span>
                 </Button>
               </div>
             </div>
@@ -338,6 +387,151 @@ const Screens = () => {
         onOpenChange={setIsModalOpen}
         onConnect={handleConnectScreen}
       />
+
+      {/* Advanced Export Modal */}
+      <Dialog open={exportModalOpen} onOpenChange={setExportModalOpen}>
+        <DialogContent className="sm:max-w-[540px]">
+          <DialogHeader>
+            <DialogTitle>Export Screens Data</DialogTitle>
+            <DialogDescription>
+              Choose file format, scope, status/flow filters, and columns to include.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4 py-2 max-h-[65vh] overflow-y-auto pr-1">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label className="text-xs font-semibold">File Format</Label>
+                <Select value={exportFormat} onValueChange={(v) => setExportFormat(v as ExportFormat)}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="excel">Excel (.xlsx)</SelectItem>
+                    <SelectItem value="csv">CSV (.csv)</SelectItem>
+                    <SelectItem value="json">JSON (.json)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs font-semibold">Data Scope</Label>
+                <Select value={exportScope} onValueChange={(v) => setExportScope(v as "filtered" | "all")}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="filtered">Active Filters ({filteredScreens.length})</SelectItem>
+                    <SelectItem value="all">All Screens ({screens.length})</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label className="text-xs font-semibold">Flow Type</Label>
+                <Select value={exportFlowFilter} onValueChange={setExportFlowFilter}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All Flow Types</SelectItem>
+                    {availableFlowTypes.map((ft) => (
+                      <SelectItem key={ft} value={ft}>{ft}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="min-users" className="text-xs font-semibold">Min Total Users</Label>
+                <Input
+                  id="min-users"
+                  type="number"
+                  min={0}
+                  placeholder="Any"
+                  value={exportMinUsers}
+                  onChange={(e) => setExportMinUsers(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label className="text-xs font-semibold">Include Statuses</Label>
+              <div className="flex flex-wrap gap-4 p-3 bg-muted/30 rounded-lg border">
+                {(["online", "offline", "maintenance"] as const).map((st) => (
+                  <div key={st} className="flex items-center space-x-2">
+                    <Checkbox
+                      id={`screen-st-${st}`}
+                      checked={exportStatuses[st] !== false}
+                      onCheckedChange={(checked) =>
+                        setExportStatuses((prev) => ({ ...prev, [st]: checked === true }))
+                      }
+                    />
+                    <label htmlFor={`screen-st-${st}`} className="text-xs font-medium capitalize cursor-pointer">
+                      {st}
+                    </label>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <Label className="text-xs font-semibold">Include Columns</Label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const allSelected = Object.values(exportColumns).every(Boolean);
+                    const next: Record<string, boolean> = {};
+                    Object.keys(exportColumns).forEach((k) => { next[k] = !allSelected; });
+                    setExportColumns(next);
+                  }}
+                  className="text-xs text-primary hover:underline"
+                >
+                  {Object.values(exportColumns).every(Boolean) ? "Deselect All" : "Select All"}
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5 p-3 bg-muted/30 rounded-lg border">
+                {Object.keys(exportColumns).map((col) => (
+                  <div key={col} className="flex items-center space-x-2">
+                    <Checkbox
+                      id={`screen-col-${col}`}
+                      checked={exportColumns[col] !== false}
+                      onCheckedChange={(checked) =>
+                        setExportColumns((prev) => ({ ...prev, [col]: checked === true }))
+                      }
+                    />
+                    <label htmlFor={`screen-col-${col}`} className="text-xs font-medium cursor-pointer">
+                      {col}
+                    </label>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setExportModalOpen(false)} disabled={isExporting}>
+              Cancel
+            </Button>
+            <Button onClick={handleExportScreens} disabled={isExporting || exportFilteredScreens.length === 0}>
+              {isExporting ? (
+                <>
+                  <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                  Exporting...
+                </>
+              ) : (
+                <>
+                  <Download className="w-4 h-4 mr-2" />
+                  Export {exportFilteredScreens.length} Screen{exportFilteredScreens.length === 1 ? "" : "s"}
+                </>
+              )}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };

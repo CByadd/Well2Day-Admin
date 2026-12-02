@@ -22,7 +22,7 @@ import { Label } from "@/components/ui/label";
 import api from "@/lib/api";
 import { useToast } from "@/hooks/use-toast";
 import PeakHoursChart from "@/components/screens/PeakHoursChart";
-import * as XLSX from "xlsx";
+import { exportRecords } from "@/lib/exportUtils";
 
 interface UserLog {
   id: string;
@@ -404,13 +404,15 @@ const ScreenDetails = () => {
         exportData = exportData.filter(log => log.userName !== 'Anonymous' && log.userName !== '-');
       }
 
-      // Filter by BMI categories
+      // Filter by BMI categories (case-insensitive)
       const selectedCategories = Object.entries(exportFilters.categories)
         .filter(([_, selected]) => selected)
-        .map(([category, _]) => category);
+        .map(([category]) => category.toLowerCase());
 
       if (selectedCategories.length > 0) {
-        exportData = exportData.filter(log => selectedCategories.includes(log.category));
+        exportData = exportData.filter((log) =>
+          selectedCategories.includes((log.category || "").toLowerCase())
+        );
       }
 
       if (exportData.length === 0) {
@@ -452,45 +454,16 @@ const ScreenDetails = () => {
         };
       });
 
-      const date = new Date().toISOString().split('T')[0];
       const screenId = id || 'screen';
       const filterSuffix = exportFilters.registeredUsersOnly ? '_registered' : '';
       const fmt = exportFilters.format || "csv";
 
-      if (fmt === "excel") {
-        const wb = XLSX.utils.book_new();
-        const ws = XLSX.utils.json_to_sheet(formattedData);
-        ws['!cols'] = [
-          { wch: 5 }, { wch: 22 }, { wch: 20 }, { wch: 15 },
-          { wch: 12 }, { wch: 12 }, { wch: 10 }, { wch: 15 }, { wch: 15 }, { wch: 20 }
-        ];
-        XLSX.utils.book_append_sheet(wb, ws, 'UserActivity');
-        const filename = `${screenId}_export_${date}${filterSuffix}.xlsx`;
-        XLSX.writeFile(wb, filename);
-      } else if (fmt === "json") {
-        const jsonContent = JSON.stringify(formattedData, null, 2);
-        const blob = new Blob([jsonContent], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = `${screenId}_export_${date}${filterSuffix}.json`;
-        link.click();
-        URL.revokeObjectURL(url);
-      } else {
-        // CSV
-        const headers = Object.keys(formattedData[0]);
-        const rows = formattedData.map(row =>
-          headers.map(h => `"${String((row as any)[h]).replace(/"/g, '""')}"`).join(',')
-        );
-        const csvContent = [headers.join(','), ...rows].join('\n');
-        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = `${screenId}_export_${date}${filterSuffix}.csv`;
-        link.click();
-        URL.revokeObjectURL(url);
-      }
+      exportRecords({
+        rows: formattedData,
+        filenamePrefix: `${screenId}_export${filterSuffix}`,
+        sheetName: "UserActivity",
+        format: fmt,
+      });
 
       toast({
         title: "Export successful",
